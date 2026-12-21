@@ -11,6 +11,7 @@ namespace ss {
 struct HostResources {
   int logical_cores = 1;
   uint64_t ram_bytes = 0;
+  uint64_t avail_ram_bytes = 0;
 };
 
 struct HardwareSnapshot {

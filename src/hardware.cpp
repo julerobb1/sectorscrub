@@ -61,13 +61,18 @@ HostResources query_host_resources() {
   h.logical_cores = si.dwNumberOfProcessors ? static_cast<int>(si.dwNumberOfProcessors) : 1;
   MEMORYSTATUSEX ms{};
   ms.dwLength = sizeof(ms);
-  if (GlobalMemoryStatusEx(&ms)) h.ram_bytes = static_cast<uint64_t>(ms.ullTotalPhys);
+  if (GlobalMemoryStatusEx(&ms)) {
+    h.ram_bytes = static_cast<uint64_t>(ms.ullTotalPhys);
+    h.avail_ram_bytes = static_cast<uint64_t>(ms.ullAvailPhys);
+  }
 #else
   long cores = sysconf(_SC_NPROCESSORS_ONLN);
   h.logical_cores = cores > 0 ? static_cast<int>(cores) : 1;
   struct sysinfo info {};
   if (sysinfo(&info) == 0) {
-    h.ram_bytes = static_cast<uint64_t>(info.totalram) * static_cast<uint64_t>(info.mem_unit);
+    const uint64_t unit = info.mem_unit ? static_cast<uint64_t>(info.mem_unit) : 1;
+    h.ram_bytes = static_cast<uint64_t>(info.totalram) * unit;
+    h.avail_ram_bytes = static_cast<uint64_t>(info.freeram) * unit;
   }
 #endif
   return h;
@@ -130,9 +135,9 @@ BalancedParams balance_params(const HardwareSnapshot& hw, bool profile_auto) {
     p.chunk_kb = std::min(p.chunk_kb, 512u);
   }
 
-  int threads = hw.host.logical_cores / 2;
+  int threads = hw.host.logical_cores / 3;
   if (threads < 1) threads = 1;
-  if (threads > 4) threads = 4;
+  if (threads > 2) threads = 2;
   p.compress_threads = threads;
   return p;
 }

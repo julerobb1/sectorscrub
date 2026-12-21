@@ -24,6 +24,8 @@ set(SECTORSCRUB_SOURCES
   src/space.cpp
   src/container.cpp
   src/hardware.cpp
+  src/membudget.cpp
+  src/ringbuf.cpp
   src/backup.cpp
   src/list_op.cpp
   src/image_op.cpp
@@ -54,10 +56,8 @@ if(MINGW)
   target_link_options(sectorscrub_core PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 
-if(UNIX AND NOT APPLE)
-  find_package(Threads REQUIRED)
-  target_link_libraries(sectorscrub_core PUBLIC Threads::Threads)
-endif()
+find_package(Threads REQUIRED)
+target_link_libraries(sectorscrub_core PUBLIC Threads::Threads)
 
 if(MSVC)
   target_compile_options(sectorscrub PRIVATE /W4 /permissive- /utf-8)

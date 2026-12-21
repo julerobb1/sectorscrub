@@ -6,7 +6,9 @@
 #include "interrupt.hpp"
 #include "lz4.hpp"
 #include "mapfile.hpp"
+#include "membudget.hpp"
 #include "patterns.hpp"
+#include "ringbuf.hpp"
 #include "restore_op.hpp"
 #include "safety.hpp"
 #include "scrub_op.hpp"
@@ -15,6 +17,7 @@
 #include "space.hpp"
 #include "util.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef SECTORSCRUB_TEST_BINARY
@@ -790,7 +794,7 @@ static void test_hardware_profiles() {
   sata.host.ram_bytes = 16ULL * 1024 * 1024 * 1024;
   auto p = ss::balance_params(sata, true);
   CHECK(p.chunk_kb == 2048);
-  CHECK(p.compress_threads == 4);
+  CHECK(p.compress_threads == 2);
   CHECK(!p.refuse_ssd_scrub);
 
   ss::HardwareSnapshot usb;
@@ -849,6 +853,120 @@ static void test_cli_container_roundtrip() {
   CHECK(read_file(target) == payload);
 }
 
+static void test_buffer_budget_auto() {
+  ++g_runs;
+  ss::MemoryStatus big;
+  big.total_bytes = 64ULL * 1024 * 1024 * 1024;
+  big.avail_bytes = 48ULL * 1024 * 1024 * 1024;
+  ss::set_memory_status_override(big);
+  ss::BufferBudget b;
+  std::string err;
+  CHECK(ss::choose_buffer_budget("auto", b, err));
+  CHECK(b.automatic);
+  CHECK(b.mib == 12288);
+
+  ss::MemoryStatus small;
+  small.total_bytes = 8ULL * 1024 * 1024 * 1024;
+  small.avail_bytes = 5ULL * 1024 * 1024 * 1024;
+  ss::set_memory_status_override(small);
+  CHECK(ss::choose_buffer_budget("auto", b, err));
+  CHECK(b.mib >= 128);
+  CHECK(b.mib <= 12288);
+  CHECK(b.mib == 1280);
+
+  CHECK(ss::choose_buffer_budget("256", b, err));
+  CHECK(!b.automatic);
+  CHECK(b.mib == 256);
+  CHECK(!ss::choose_buffer_budget("0", b, err));
+  ss::clear_memory_status_override();
+}
+
+static void test_container_memory_bounded() {
+  ++g_runs;
+  ss::clear_interrupt();
+  auto dir = temp_dir() / "membound";
+  fs::remove_all(dir);
+  fs::create_directories(dir);
+  const uint32_t sec = 512;
+  const uint64_t size = 256ULL * 1024ULL * 1024ULL;
+  ss::SimDevice src(size, sec, "MEMSRC");
+  src.fill_pattern_bytes(13);
+
+  ss::ContainerOptions copt;
+  copt.dest_dirs = {dir.string()};
+  copt.prefix = "mem";
+  copt.manifest_path = (dir / "mem.manifest.json").string();
+  copt.chunk_size = 1024 * 1024;
+  copt.compress = ss::CompressMode::Auto;
+  copt.reserve_bytes = 0;
+  ss::ContainerSink sink(size, sec, copt);
+
+  const uint64_t rss_before = ss::process_rss_bytes();
+  uint64_t peak_resident = 0;
+  uint64_t peak_rss = rss_before;
+  std::vector<uint8_t> buf(static_cast<size_t>(copt.chunk_size));
+  std::string err;
+  for (uint64_t off = 0; off < size; off += copt.chunk_size) {
+    std::memcpy(buf.data(), src.data() + off, buf.size());
+    CHECK_MSG(sink.write(off, buf.data(), buf.size(), err), err);
+    peak_resident = std::max(peak_resident, sink.resident_bytes());
+    if ((off / copt.chunk_size) % 16 == 0) {
+      peak_rss = std::max(peak_rss, ss::process_rss_bytes());
+    }
+  }
+  CHECK_MSG(peak_resident <= 4ULL * 1024ULL * 1024ULL,
+            "container resident payload grew without bound");
+  CHECK(sink.released_chunks() >= 250);
+  CHECK(sink.resident_bytes() <= 4ULL * 1024ULL * 1024ULL);
+  if (rss_before > 0) {
+    CHECK_MSG(peak_rss < rss_before + 96ULL * 1024ULL * 1024ULL,
+              "process RSS climbed while imaging the synthetic stream");
+  }
+
+  ss::MapFile map;
+  map.reset(size, sec);
+  map.set_range(0, size, ss::MapStatus::Finished);
+  CHECK(sink.flush(err));
+  CHECK(sink.finalize(map, src.identity(), err));
+  CHECK(sink.resident_bytes() == 0);
+
+  ss::ImageManifest man;
+  CHECK(ss::load_manifest(copt.manifest_path, man, err));
+  CHECK(ss::verify_manifest_payloads(man, err));
+  ss::ContainerReader reader;
+  CHECK(reader.open(man, err));
+  std::vector<uint8_t> back(static_cast<size_t>(copt.chunk_size));
+  double ms = 0;
+  CHECK(reader.read(0, back.data(), back.size(), &ms));
+  CHECK(std::memcmp(back.data(), src.data(), back.size()) == 0);
+  CHECK(reader.read(size - back.size(), back.data(), back.size(), &ms));
+  CHECK(std::memcmp(back.data(), src.data() + (size - back.size()), back.size()) == 0);
+
+  auto img_dir = temp_dir() / "membound-image";
+  fs::remove_all(img_dir);
+  fs::create_directories(img_dir);
+  ss::ContainerOptions iopt = copt;
+  iopt.dest_dirs = {img_dir.string()};
+  iopt.manifest_path = (img_dir / "mem.manifest.json").string();
+  ss::ContainerSink sink2(size, sec, iopt);
+  ss::MapFile map2;
+  ss::ImageOptions opt;
+  opt.quiet = true;
+  opt.chunk_kb = 1024;
+  opt.buffer_bytes = 8ULL * 1024ULL * 1024ULL;
+  opt.buffer_mib = 8;
+  auto r = ss::run_image_sink(src, sink2, map2, (img_dir / "mem.map").string(), opt, nullptr);
+  CHECK_MSG(r.ok, r.error);
+  CHECK(map2.bytes_in(ss::MapStatus::Finished) == size);
+  ss::ImageManifest man2;
+  CHECK(ss::load_manifest(iopt.manifest_path, man2, err));
+  CHECK(ss::verify_manifest_payloads(man2, err));
+  ss::ContainerReader reader2;
+  CHECK(reader2.open(man2, err));
+  CHECK(reader2.read(4096, back.data(), 4096, &ms));
+  CHECK(std::memcmp(back.data(), src.data() + 4096, 4096) == 0);
+}
+
 static void test_ssd_refusal_profile() {
   ++g_runs;
   ss::DeviceIdentity id;
@@ -888,6 +1006,8 @@ int main() {
   test_same_disk_refusal();
   test_hardware_profiles();
   test_cli_container_roundtrip();
+  test_buffer_budget_auto();
+  test_container_memory_bounded();
   test_ssd_refusal_profile();
 
   if (g_fails) {

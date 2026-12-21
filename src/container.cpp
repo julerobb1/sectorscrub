@@ -11,9 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <atomic>
 #include <sstream>
-#include <thread>
 
 namespace ss {
 namespace fs = std::filesystem;
@@ -313,17 +311,58 @@ bool RawDeviceSink::finalize(const MapFile&, const DeviceIdentity& src, std::str
 ContainerSink::ContainerSink(uint64_t source_size, uint32_t sector, ContainerOptions opt)
     : source_size_(source_size), sector_(sector ? sector : 512), opt_(std::move(opt)) {
   if (opt_.chunk_size < sector_) opt_.chunk_size = sector_;
-  const uint64_t nchunks = (source_size_ + opt_.chunk_size - 1) / opt_.chunk_size;
-  dirty_.resize(static_cast<size_t>(nchunks));
   dest_written_.assign(opt_.dest_dirs.size(), 0);
   manifest_.source_size = source_size_;
   manifest_.logical_sector = sector_;
   manifest_.chunk_size = opt_.chunk_size;
   manifest_.compress = compress_mode_name(opt_.compress);
   manifest_.format = "sectorscrub-container";
+  if (opt_.compress_threads < 1) opt_.compress_threads = 1;
+  if (opt_.compress_threads > 2) opt_.compress_threads = 2;
 }
 
-ContainerSink::~ContainerSink() = default;
+ContainerSink::~ContainerSink() { close_part(); }
+
+uint32_t ContainerSink::chunk_bytes(uint64_t index) const {
+  uint64_t offset = index * opt_.chunk_size;
+  if (offset >= source_size_) return 0;
+  return static_cast<uint32_t>(std::min<uint64_t>(opt_.chunk_size, source_size_ - offset));
+}
+
+void ContainerSink::rebuild_index() {
+  chunk_pos_.clear();
+  chunk_pos_.reserve(manifest_.chunks.size());
+  for (size_t i = 0; i < manifest_.chunks.size(); ++i) {
+    chunk_pos_[manifest_.chunks[i].index] = i;
+  }
+}
+
+const ChunkRecord* ContainerSink::find_chunk(uint64_t index) const {
+  auto it = chunk_pos_.find(index);
+  if (it == chunk_pos_.end()) return nullptr;
+  if (it->second >= manifest_.chunks.size()) return nullptr;
+  return &manifest_.chunks[it->second];
+}
+
+bool ContainerSink::chunk_complete(const AssembleChunk& slot) const {
+  return !slot.data.empty() && slot.filled >= slot.data.size();
+}
+
+uint64_t ContainerSink::resident_bytes() const {
+  uint64_t n = 0;
+  for (const auto& kv : assembling_) {
+    n += kv.second.data.capacity();
+    n += kv.second.written.capacity();
+  }
+  return n;
+}
+
+void ContainerSink::release_slot(uint64_t index) {
+  auto it = assembling_.find(index);
+  if (it == assembling_.end()) return;
+  assembling_.erase(it);
+  ++released_chunks_;
+}
 
 bool ContainerSink::ensure_dirs(std::string& error) {
   for (const auto& d : opt_.dest_dirs) {
@@ -341,6 +380,32 @@ bool ContainerSink::ensure_dirs(std::string& error) {
   return true;
 }
 
+bool ContainerSink::close_part() {
+  if (part_stream_.is_open()) {
+    part_stream_.flush();
+    part_stream_.close();
+  }
+  part_path_.clear();
+  return true;
+}
+
+bool ContainerSink::ensure_part_open(std::string& error) {
+  if (manifest_.parts.empty()) {
+    error = "no container part is open";
+    return false;
+  }
+  const std::string& path = manifest_.parts.back().path;
+  if (part_stream_.is_open() && part_path_ == path) return true;
+  close_part();
+  part_stream_.open(path, std::ios::binary | std::ios::app);
+  if (!part_stream_) {
+    error = "cannot open part " + path;
+    return false;
+  }
+  part_path_ = path;
+  return true;
+}
+
 bool ContainerSink::open_existing(std::string& error) {
   if (!file_exists(opt_.manifest_path)) return true;
   if (!load_manifest(opt_.manifest_path, manifest_, error)) return false;
@@ -348,22 +413,76 @@ bool ContainerSink::open_existing(std::string& error) {
     error = "existing manifest size does not match source";
     return false;
   }
+  rebuild_index();
   if (!manifest_.parts.empty()) {
     current_part_ = manifest_.parts.back().index;
     current_part_size_ = manifest_.parts.back().size;
+    const std::string& last = manifest_.parts.back().path;
+    for (size_t i = 0; i < opt_.dest_dirs.size(); ++i) {
+      if (last.find(opt_.dest_dirs[i]) != std::string::npos) {
+        current_dest_ = i;
+        break;
+      }
+    }
   }
   return true;
 }
 
-ContainerSink::DirtyChunk& ContainerSink::chunk_slot(uint64_t index) {
-  auto& slot = dirty_[static_cast<size_t>(index)];
-  if (slot.data.empty()) {
-    uint64_t offset = index * opt_.chunk_size;
-    uint32_t n = static_cast<uint32_t>(std::min<uint64_t>(opt_.chunk_size, source_size_ - offset));
-    slot.data.assign(n, 0);
-    slot.written.assign(n, 0);
+bool ContainerSink::load_existing_chunk(uint64_t index, AssembleChunk& slot, std::string& error) {
+  const ChunkRecord* rec = find_chunk(index);
+  if (!rec) return true;
+  slot.data.assign(rec->raw_size, 0);
+  slot.written.assign(rec->raw_size, 1);
+  slot.filled = rec->raw_size;
+  if (rec->kind == ChunkKind::Zero) return true;
+  if (rec->part >= manifest_.parts.size()) {
+    error = "chunk part out of range";
+    return false;
   }
-  return slot;
+  std::vector<uint8_t> stored(rec->stored_size);
+  if (rec->stored_size &&
+      !read_file_bytes(manifest_.parts[rec->part].path, rec->part_offset, stored.data(),
+                       rec->stored_size)) {
+    error = "cannot reload stored chunk";
+    return false;
+  }
+  if (rec->kind == ChunkKind::Raw) {
+    if (stored.size() != slot.data.size()) {
+      error = "raw stored size mismatch";
+      return false;
+    }
+    slot.data = std::move(stored);
+  } else if (rec->kind == ChunkKind::Lz4) {
+    if (!lz4_decompress(stored.data(), stored.size(), slot.data.data(), slot.data.size())) {
+      error = "lz4 decompress failed while reloading chunk";
+      return false;
+    }
+  }
+  return true;
+}
+
+ContainerSink::AssembleChunk& ContainerSink::assemble_slot(uint64_t index, std::string& error,
+                                                          bool* ok) {
+  auto it = assembling_.find(index);
+  if (it != assembling_.end()) {
+    if (ok) *ok = true;
+    return it->second;
+  }
+  AssembleChunk slot;
+  const uint32_t n = chunk_bytes(index);
+  slot.data.assign(n, 0);
+  slot.written.assign(n, 0);
+  slot.filled = 0;
+  if (find_chunk(index)) {
+    if (!load_existing_chunk(index, slot, error)) {
+      if (ok) *ok = false;
+      assembling_[index] = std::move(slot);
+      return assembling_[index];
+    }
+  }
+  assembling_[index] = std::move(slot);
+  if (ok) *ok = true;
+  return assembling_[index];
 }
 
 bool ContainerSink::write(uint64_t offset, const void* buf, size_t len, std::string& error) {
@@ -373,16 +492,27 @@ bool ContainerSink::write(uint64_t offset, const void* buf, size_t len, std::str
   }
   const uint8_t* p = static_cast<const uint8_t*>(buf);
   uint64_t done = 0;
+  std::vector<uint64_t> completed;
   while (done < len) {
     uint64_t abs = offset + done;
     uint64_t index = abs / opt_.chunk_size;
     uint64_t inner = abs % opt_.chunk_size;
-    auto& slot = chunk_slot(index);
+    bool ok = true;
+    auto& slot = assemble_slot(index, error, &ok);
+    if (!ok) return false;
     size_t n = static_cast<size_t>(std::min<uint64_t>(len - done, slot.data.size() - inner));
     std::memcpy(slot.data.data() + inner, p + done, n);
-    std::memset(slot.written.data() + inner, 1, n);
-    slot.dirty = true;
+    for (size_t i = 0; i < n; ++i) {
+      if (!slot.written[inner + i]) {
+        slot.written[inner + i] = 1;
+        ++slot.filled;
+      }
+    }
+    if (chunk_complete(slot)) completed.push_back(index);
     done += n;
+  }
+  for (uint64_t index : completed) {
+    if (!store_assembled(index, error)) return false;
   }
   return true;
 }
@@ -399,6 +529,7 @@ bool ContainerSink::choose_part(uint64_t need, std::string& error) {
   };
 
   auto create_part = [&](size_t dest, uint32_t index) -> bool {
+    close_part();
     current_dest_ = dest;
     current_part_ = index;
     PartRecord p;
@@ -413,7 +544,7 @@ bool ContainerSink::choose_part(uint64_t need, std::string& error) {
     p.size = 8;
     manifest_.parts.push_back(p);
     current_part_size_ = 8;
-    return true;
+    return ensure_part_open(error);
   };
 
   if (manifest_.parts.empty()) {
@@ -425,14 +556,14 @@ bool ContainerSink::choose_part(uint64_t need, std::string& error) {
   }
 
   const bool split = opt_.split_bytes > 0 && current_part_size_ + need > opt_.split_bytes;
-  if (!split && usable(current_dest_) >= need) return true;
+  if (!split && usable(current_dest_) >= need) return ensure_part_open(error);
 
   for (size_t step = 1; step <= opt_.dest_dirs.size(); ++step) {
     size_t i = (current_dest_ + step) % opt_.dest_dirs.size();
     if (usable(i) < need + 8) continue;
     return create_part(i, manifest_.parts.back().index + 1);
   }
-  if (!split && usable(current_dest_) >= need) return true;
+  if (!split && usable(current_dest_) >= need) return ensure_part_open(error);
   error = "destination volumes are out of space after reserve margin";
   return false;
 }
@@ -440,35 +571,34 @@ bool ContainerSink::choose_part(uint64_t need, std::string& error) {
 bool ContainerSink::append_record(const ChunkRecord& rec, const uint8_t* payload, std::string& error) {
   const uint64_t need = 32 + rec.stored_size;
   if (!choose_part(need, error)) return false;
+  if (!ensure_part_open(error)) return false;
   auto& part = manifest_.parts.back();
-  std::ofstream out(part.path, std::ios::binary | std::ios::app);
-  if (!out) {
-    error = "cannot append to " + part.path;
-    return false;
-  }
   uint32_t hdr[4] = {static_cast<uint32_t>(rec.kind), rec.raw_size, rec.stored_size, rec.part};
   uint64_t index = rec.index;
   uint64_t offset = rec.offset;
-  out.write(reinterpret_cast<char*>(&index), 8);
-  out.write(reinterpret_cast<char*>(&offset), 8);
-  out.write(reinterpret_cast<char*>(hdr), 16);
+  part_stream_.write(reinterpret_cast<char*>(&index), 8);
+  part_stream_.write(reinterpret_cast<char*>(&offset), 8);
+  part_stream_.write(reinterpret_cast<char*>(hdr), 16);
   if (rec.stored_size && payload) {
-    out.write(reinterpret_cast<const char*>(payload), rec.stored_size);
+    part_stream_.write(reinterpret_cast<const char*>(payload), rec.stored_size);
   }
-  if (!out) {
+  if (!part_stream_) {
     error = "failed writing chunk payload";
     return false;
   }
   current_part_size_ += need;
   part.size = current_part_size_;
   if (current_dest_ < dest_written_.size()) dest_written_[current_dest_] += need;
+  writes_since_flush_ += need;
+  if (writes_since_flush_ >= 8ULL * 1024ULL * 1024ULL) {
+    part_stream_.flush();
+    writes_since_flush_ = 0;
+  }
   return true;
 }
 
-ContainerSink::EncodedChunk ContainerSink::encode_chunk(uint64_t index) {
-  auto& slot = chunk_slot(index);
-  const uint8_t* data = slot.data.data();
-  uint32_t n = static_cast<uint32_t>(slot.data.size());
+ContainerSink::EncodedChunk ContainerSink::encode_chunk(uint64_t index, const uint8_t* data,
+                                                       uint32_t n) {
   EncodedChunk out;
   out.rec.index = index;
   out.rec.offset = index * opt_.chunk_size;
@@ -493,66 +623,52 @@ ContainerSink::EncodedChunk ContainerSink::encode_chunk(uint64_t index) {
   return out;
 }
 
-bool ContainerSink::store_chunk(uint64_t index, std::string& error) {
-  return store_chunks({index}, error);
+bool ContainerSink::store_payload(const EncodedChunk& encoded, std::string& error) {
+  ChunkRecord rec = encoded.rec;
+  rec.part = current_part_;
+  if (!append_record(rec, encoded.payload.empty() ? nullptr : encoded.payload.data(), error)) {
+    return false;
+  }
+  rec.part = manifest_.parts.back().index;
+  rec.part_offset = manifest_.parts.back().size - rec.stored_size;
+  auto it = chunk_pos_.find(rec.index);
+  if (it != chunk_pos_.end() && it->second < manifest_.chunks.size()) {
+    manifest_.chunks[it->second] = rec;
+  } else {
+    chunk_pos_[rec.index] = manifest_.chunks.size();
+    manifest_.chunks.push_back(rec);
+  }
+  return true;
 }
 
-bool ContainerSink::store_chunks(const std::vector<uint64_t>& indices, std::string& error) {
-  if (indices.empty()) return true;
-  std::vector<EncodedChunk> encoded(indices.size());
-  int threads = opt_.compress_threads;
-  if (threads < 1) threads = 1;
-  if (threads > 4) threads = 4;
-  if (threads == 1 || indices.size() == 1) {
-    for (size_t i = 0; i < indices.size(); ++i) encoded[i] = encode_chunk(indices[i]);
-  } else {
-    std::atomic<size_t> next{0};
-    auto worker = [&]() {
-      while (true) {
-        size_t i = next.fetch_add(1);
-        if (i >= indices.size()) break;
-        encoded[i] = encode_chunk(indices[i]);
-      }
-    };
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(worker);
-    for (auto& th : pool) th.join();
-  }
-  for (size_t i = 0; i < indices.size(); ++i) {
-    auto& rec = encoded[i].rec;
-    rec.part = current_part_;
-    if (!append_record(rec, encoded[i].payload.empty() ? nullptr : encoded[i].payload.data(), error)) {
-      return false;
-    }
-    rec.part = manifest_.parts.back().index;
-    rec.part_offset = manifest_.parts.back().size - rec.stored_size;
-    bool replaced = false;
-    for (auto& old : manifest_.chunks) {
-      if (old.index == rec.index) {
-        old = rec;
-        replaced = true;
-        break;
-      }
-    }
-    if (!replaced) manifest_.chunks.push_back(rec);
-    dirty_[static_cast<size_t>(rec.index)].dirty = false;
-  }
+bool ContainerSink::store_assembled(uint64_t index, std::string& error) {
+  auto it = assembling_.find(index);
+  if (it == assembling_.end()) return true;
+  EncodedChunk encoded = encode_chunk(index, it->second.data.data(),
+                                      static_cast<uint32_t>(it->second.data.size()));
+  if (!store_payload(encoded, error)) return false;
+  release_slot(index);
   return true;
 }
 
 bool ContainerSink::save_manifest(std::string& error) {
   std::sort(manifest_.chunks.begin(), manifest_.chunks.end(),
             [](const ChunkRecord& a, const ChunkRecord& b) { return a.index < b.index; });
+  rebuild_index();
   return ss::save_manifest(opt_.manifest_path, manifest_, error);
 }
 
 bool ContainerSink::flush(std::string& error) {
   if (!ensure_dirs(error)) return false;
-  std::vector<uint64_t> dirty;
-  for (uint64_t i = 0; i < dirty_.size(); ++i) {
-    if (dirty_[static_cast<size_t>(i)].dirty) dirty.push_back(i);
+  std::vector<uint64_t> ready;
+  ready.reserve(assembling_.size());
+  for (const auto& kv : assembling_) {
+    if (chunk_complete(kv.second)) ready.push_back(kv.first);
   }
-  if (!store_chunks(dirty, error)) return false;
+  for (uint64_t index : ready) {
+    if (!store_assembled(index, error)) return false;
+  }
+  if (part_stream_.is_open()) part_stream_.flush();
   return save_manifest(error);
 }
 
@@ -560,27 +676,27 @@ bool ContainerSink::finalize(const MapFile&, const DeviceIdentity& src, std::str
   manifest_.source_serial = src.serial;
   manifest_.source_model = src.model;
   if (!ensure_dirs(error)) return false;
-  std::vector<uint64_t> pending;
-  for (uint64_t i = 0; i < dirty_.size(); ++i) {
-    bool have = false;
-    for (const auto& c : manifest_.chunks) {
-      if (c.index == i) {
-        have = true;
-        break;
-      }
+  const uint64_t nchunks = (source_size_ + opt_.chunk_size - 1) / opt_.chunk_size;
+  for (uint64_t i = 0; i < nchunks; ++i) {
+    if (find_chunk(i) && assembling_.find(i) == assembling_.end()) continue;
+    if (assembling_.find(i) == assembling_.end()) {
+      AssembleChunk slot;
+      const uint32_t n = chunk_bytes(i);
+      slot.data.assign(n, 0);
+      slot.written.assign(n, 1);
+      slot.filled = n;
+      assembling_[i] = std::move(slot);
     }
-    if (dirty_[static_cast<size_t>(i)].dirty || !have) {
-      if (dirty_[static_cast<size_t>(i)].data.empty()) chunk_slot(i);
-      pending.push_back(i);
-    }
+    if (!store_assembled(i, error)) return false;
   }
-  if (!store_chunks(pending, error)) return false;
+  close_part();
   ContainerReader reader;
   if (!reader.open(manifest_, error)) return false;
   Sha256 all;
   std::vector<uint8_t> buf(opt_.chunk_size);
   std::sort(manifest_.chunks.begin(), manifest_.chunks.end(),
             [](const ChunkRecord& a, const ChunkRecord& b) { return a.index < b.index; });
+  rebuild_index();
   for (const auto& c : manifest_.chunks) {
     double ms = 0;
     if (!reader.read(c.offset, buf.data(), c.raw_size, &ms)) {
@@ -591,6 +707,7 @@ bool ContainerSink::finalize(const MapFile&, const DeviceIdentity& src, std::str
   }
   manifest_.data_sha256 = all.finish_hex();
   if (!verify_manifest_payloads(manifest_, error)) return false;
+  assembling_.clear();
   return save_manifest(error);
 }
 
@@ -606,6 +723,10 @@ bool ContainerReader::open(const ImageManifest& manifest, std::string& error) {
   id_.is_file = true;
   cache_.assign(manifest.chunk_size, 0);
   cache_index_ = UINT64_MAX;
+  chunk_pos_.clear();
+  for (size_t i = 0; i < manifest_.chunks.size(); ++i) {
+    chunk_pos_[manifest_.chunks[i].index] = i;
+  }
   if (manifest.chunks.empty()) {
     error = "manifest has no chunks";
     return false;
@@ -615,17 +736,12 @@ bool ContainerReader::open(const ImageManifest& manifest, std::string& error) {
 
 bool ContainerReader::load_chunk(uint64_t index, std::string& error) {
   if (cache_index_ == index) return true;
-  const ChunkRecord* rec = nullptr;
-  for (const auto& c : manifest_.chunks) {
-    if (c.index == index) {
-      rec = &c;
-      break;
-    }
-  }
-  if (!rec) {
+  auto it = chunk_pos_.find(index);
+  if (it == chunk_pos_.end() || it->second >= manifest_.chunks.size()) {
     error = "missing chunk " + std::to_string(index);
     return false;
   }
+  const ChunkRecord* rec = &manifest_.chunks[it->second];
   cache_.assign(rec->raw_size, 0);
   if (rec->kind == ChunkKind::Zero) {
     cache_index_ = index;

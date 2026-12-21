@@ -8,6 +8,7 @@
 #include "interrupt.hpp"
 #include "list_op.hpp"
 #include "mapfile.hpp"
+#include "membudget.hpp"
 #include "restore_op.hpp"
 #include "safety.hpp"
 #include "scrub_op.hpp"
@@ -45,6 +46,7 @@ void print_help() {
       << "  --reserve-gb N          free-space headroom per destination (default 5)\n"
       << "  --manifest PATH         container or raw hash manifest\n"
       << "  --chunk-kb N            override automatic chunk size\n"
+      << "  --buffer-mb auto|N      RAM read buffer (default auto, max 12288)\n"
       << "  --skip-kb N             skip after error/slow read\n"
       << "  --max-skip-kb N         skip ceiling (default 65536)\n"
       << "  --slow-ms N             slow-read threshold\n"
@@ -240,6 +242,18 @@ int cmd_image(const Args& a) {
   ImageOptions iopt = image_opts_from_args(a);
   int compress_threads = 1;
   apply_profile(a, src_dev->identity(), &smart, &iopt, nullptr, &compress_threads);
+  BufferBudget budget;
+  std::string budget_err;
+  if (!choose_buffer_budget(get(a, "buffer-mb", "auto"), budget, budget_err)) {
+    std::cerr << budget_err << "\n";
+    return 2;
+  }
+  iopt.buffer_bytes = budget.bytes;
+  iopt.buffer_mib = budget.mib;
+  if (!has_flag(a, "quiet")) {
+    std::cout << "image buffer:     " << budget.mib << " MiB"
+              << (budget.automatic ? " (auto)" : "") << "\n";
+  }
 
   MapFile map;
   if (file_exists(map_path)) {

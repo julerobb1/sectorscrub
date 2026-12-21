@@ -5,8 +5,10 @@
 #include "types.hpp"
 
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ss {
@@ -63,6 +65,7 @@ class ImageSink {
   virtual bool write(uint64_t offset, const void* buf, size_t len, std::string& error) = 0;
   virtual bool flush(std::string& error) = 0;
   virtual bool finalize(const MapFile& map, const DeviceIdentity& src, std::string& error) = 0;
+  virtual uint64_t resident_bytes() const { return 0; }
 };
 
 class RawDeviceSink : public ImageSink {
@@ -106,36 +109,52 @@ class ContainerSink : public ImageSink {
   bool finalize(const MapFile& map, const DeviceIdentity& src, std::string& error) override;
   bool open_existing(std::string& error);
   const ImageManifest& manifest() const { return manifest_; }
+  uint64_t resident_bytes() const override;
+  uint64_t stored_chunks() const { return manifest_.chunks.size(); }
+  uint64_t released_chunks() const { return released_chunks_; }
 
  private:
-  struct DirtyChunk {
+  struct AssembleChunk {
     std::vector<uint8_t> data;
     std::vector<uint8_t> written;
-    bool dirty = false;
+    uint32_t filled = 0;
   };
-
-  bool ensure_dirs(std::string& error);
   struct EncodedChunk {
     ChunkRecord rec;
     std::vector<uint8_t> payload;
   };
-  EncodedChunk encode_chunk(uint64_t index);
-  bool store_chunk(uint64_t index, std::string& error);
-  bool store_chunks(const std::vector<uint64_t>& indices, std::string& error);
+
+  bool ensure_dirs(std::string& error);
+  EncodedChunk encode_chunk(uint64_t index, const uint8_t* data, uint32_t n);
+  bool store_assembled(uint64_t index, std::string& error);
+  bool store_payload(const EncodedChunk& encoded, std::string& error);
   bool choose_part(uint64_t need, std::string& error);
   bool append_record(const ChunkRecord& rec, const uint8_t* payload, std::string& error);
   bool save_manifest(std::string& error);
-  DirtyChunk& chunk_slot(uint64_t index);
+  bool close_part();
+  bool ensure_part_open(std::string& error);
+  AssembleChunk& assemble_slot(uint64_t index, std::string& error, bool* ok);
+  bool load_existing_chunk(uint64_t index, AssembleChunk& slot, std::string& error);
+  void release_slot(uint64_t index);
+  void rebuild_index();
+  const ChunkRecord* find_chunk(uint64_t index) const;
+  uint32_t chunk_bytes(uint64_t index) const;
+  bool chunk_complete(const AssembleChunk& slot) const;
 
   uint64_t source_size_ = 0;
   uint32_t sector_ = 512;
   ContainerOptions opt_;
   ImageManifest manifest_;
-  std::vector<DirtyChunk> dirty_;
+  std::unordered_map<uint64_t, AssembleChunk> assembling_;
+  std::unordered_map<uint64_t, size_t> chunk_pos_;
   uint32_t current_part_ = 0;
   size_t current_dest_ = 0;
   uint64_t current_part_size_ = 0;
   std::vector<uint64_t> dest_written_;
+  std::ofstream part_stream_;
+  std::string part_path_;
+  uint64_t released_chunks_ = 0;
+  uint64_t writes_since_flush_ = 0;
 };
 
 class ContainerReader : public BlockDevice {
@@ -159,6 +178,7 @@ class ContainerReader : public BlockDevice {
   DeviceIdentity id_;
   std::vector<uint8_t> cache_;
   uint64_t cache_index_ = UINT64_MAX;
+  std::unordered_map<uint64_t, size_t> chunk_pos_;
 };
 
 bool parse_compress_mode(const std::string& s, CompressMode& out);

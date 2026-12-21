@@ -4,7 +4,11 @@
 #include "smart.hpp"
 #include "util.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
+#include <memory>
+#include <thread>
 
 namespace ss {
 
@@ -27,11 +31,27 @@ int run_list(bool verbose) {
     std::cout << "boot/os:    " << (d.is_boot ? "yes" : "no") << "\n";
     std::cout << "mounts:     " << (d.mounts.empty() ? "-" : join_comma(d.mounts)) << "\n";
     if (verbose) {
-      SmartSnapshot s = query_smart(d.path, d.index);
-      if (s.available) {
-        std::cout << "temp:       " << s.temp_f << " F\n";
-        std::cout << "SMART:      05=" << s.reallocated << " C5=" << s.pending
-                  << " C6=" << s.uncorrectable << "\n";
+      auto snap = std::make_shared<SmartSnapshot>();
+      auto done = std::make_shared<std::atomic<bool>>(false);
+      std::string path = d.path;
+      int index = d.index;
+      std::thread worker([snap, done, path, index] {
+        *snap = query_smart(path, index);
+        done->store(true);
+      });
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+      while (!done->load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      if (done->load()) {
+        worker.join();
+        if (snap->available) {
+          std::cout << "temp:       " << snap->temp_f << " F\n";
+          std::cout << "SMART:      05=" << snap->reallocated << " C5=" << snap->pending
+                    << " C6=" << snap->uncorrectable << "\n";
+        }
+      } else {
+        worker.detach();
       }
     }
     std::cout << "\n";

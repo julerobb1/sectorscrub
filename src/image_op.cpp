@@ -1,12 +1,16 @@
 #include "image_op.hpp"
 
 #include "interrupt.hpp"
+#include "membudget.hpp"
+#include "ringbuf.hpp"
 #include "status.hpp"
 #include "util.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <fstream>
 #include <iostream>
+#include <memory>
 
 namespace ss {
 namespace {
@@ -60,14 +64,23 @@ class ImageEngine {
     last_smart_ = 0;
     refresh_smart(true);
 
+    std::string err;
+    if (!start_pipe(err)) {
+      result.error = err.empty() ? "failed to start image buffer" : err;
+      fill_counts(result);
+      return result;
+    }
+
     if (!sweep()) {
+      stop_pipe();
       result.interrupted = interrupted();
-      result.error = result.interrupted ? "interrupted" : "sweep failed";
+      result.error = result.interrupted ? "interrupted" : (pipe_error_.empty() ? "sweep failed" : pipe_error_);
       persist();
       fill_counts(result);
       return result;
     }
     if (interrupted()) {
+      stop_pipe();
       persist();
       result.interrupted = true;
       result.error = "interrupted";
@@ -75,6 +88,7 @@ class ImageEngine {
       return result;
     }
     if (!trim()) {
+      stop_pipe();
       persist();
       result.interrupted = interrupted();
       result.error = result.interrupted ? "interrupted" : "trim failed";
@@ -83,6 +97,7 @@ class ImageEngine {
     }
     if (!opt_.no_scrape) {
       if (!scrape()) {
+        stop_pipe();
         persist();
         result.interrupted = interrupted();
         result.error = result.interrupted ? "interrupted" : "scrape failed";
@@ -90,11 +105,12 @@ class ImageEngine {
         return result;
       }
     }
+    stop_pipe();
     persist();
     {
-      std::string err;
-      if (!dst_.flush(err) || !dst_.finalize(map_, src_.identity(), err)) {
-        result.error = err.empty() ? "failed to finalize image" : err;
+      std::string ferr;
+      if (!dst_.flush(ferr) || !dst_.finalize(map_, src_.identity(), ferr)) {
+        result.error = ferr.empty() ? "failed to finalize image" : ferr;
         fill_counts(result);
         return result;
       }
@@ -109,7 +125,59 @@ class ImageEngine {
   }
 
  private:
+  struct PendingRead {
+    uint64_t pos = 0;
+    uint64_t len = 0;
+  };
+
+  bool start_pipe(std::string& error) {
+    uint64_t budget = opt_.buffer_bytes;
+    if (budget == 0) {
+      BufferBudget b;
+      if (!choose_buffer_budget("auto", b, error)) return false;
+      budget = b.bytes;
+    }
+    uint64_t slot = std::max(chunk_, uint64_t{1024 * 1024});
+    slot = align_up(slot, sector_);
+    const uint64_t useful = align_up(src_.size_bytes(), slot) + slot * 2;
+    if (budget > useful) budget = useful;
+    if (budget < slot * 2) budget = slot * 2;
+    pipe_ = std::make_unique<ImagePipe>(src_, dst_, slot, budget);
+    return pipe_->start(error);
+  }
+
+  void stop_pipe() {
+    if (!pipe_) return;
+    std::string err;
+    pipe_->drain(err);
+    pipe_->stop();
+    pipe_.reset();
+  }
+
+  bool drain_pipe() {
+    if (!pipe_) return true;
+    std::string err;
+    if (!pipe_->drain(err)) {
+      pipe_error_ = err;
+      return false;
+    }
+    while (!pending_.empty()) {
+      PipeDone d;
+      if (!pipe_->wait_one(d, err)) {
+        pipe_error_ = err;
+        return false;
+      }
+      PendingRead p = pending_.front();
+      pending_.pop_front();
+      if (d.read_ok && d.write_ok) {
+        map_.set_range(p.pos, p.len, MapStatus::Finished);
+      }
+    }
+    return true;
+  }
+
   bool persist() {
+    drain_pipe();
     std::string err;
     last_save_ = monotonic_seconds();
     dst_.flush(err);
@@ -207,55 +275,115 @@ class ImageEngine {
     }
   }
 
+  uint64_t untried_run(uint64_t pos) const {
+    uint64_t run = 0;
+    while (pos + run < map_.device_size() && map_.status_at(pos + run) == MapStatus::Untried &&
+           run < chunk_) {
+      run += sector_;
+    }
+    return run;
+  }
+
+  bool submit_read(uint64_t pos, uint64_t len) {
+    if (!pipe_) return false;
+    std::string err;
+    if (!pipe_->submit(pos, static_cast<size_t>(len), opt_.slow_ms, err)) {
+      pipe_error_ = err;
+      return false;
+    }
+    pending_.push_back(PendingRead{pos, len});
+    return true;
+  }
+
+  bool take_done(PipeDone& done, PendingRead& pending) {
+    if (!pipe_ || pending_.empty()) return false;
+    std::string err;
+    if (!pipe_->wait_one(done, err)) {
+      pipe_error_ = err;
+      return false;
+    }
+    pending = pending_.front();
+    pending_.pop_front();
+    bytes_read_ += done.read_ok ? pending.len : 0;
+    return true;
+  }
+
   bool sweep() {
     uint64_t skip = skip0_;
     uint64_t pos = map_.current_pos();
     if (pos > map_.device_size()) pos = 0;
     map_.set_current(pos, MapStatus::Untried);
 
-    while (pos < map_.device_size()) {
-      if (interrupted()) return false;
-      if (map_.status_at(pos) != MapStatus::Untried) {
-        Extent e;
-        if (!map_.find_first(MapStatus::Untried, pos, e)) break;
-        pos = e.pos;
-        continue;
-      }
-      uint64_t run = 0;
-      while (pos + run < map_.device_size() && map_.status_at(pos + run) == MapStatus::Untried &&
-             run < chunk_) {
-        run += sector_;
-      }
-      if (run == 0) {
-        pos += sector_;
-        continue;
-      }
-      bool slow = false;
-      const bool ok = copy_range(pos, run, &slow);
-      if (ok && !slow) {
-        map_.set_range(pos, run, MapStatus::Finished);
-        skip = skip0_;
-        pos += run;
-      } else if (ok && slow) {
-        map_.set_range(pos, run, MapStatus::Finished);
-        const uint64_t skip_from = pos + run;
-        mark_untried_as(skip_from, skip, MapStatus::NonTrimmed);
-        pos = std::min(map_.device_size(), skip_from + skip);
-        skip = std::min(max_skip_, skip * 2);
-        status_.note("slow read at LBA " + std::to_string(pos / sector_) + ", skipping ahead");
-      } else {
-        map_.set_range(pos, run, MapStatus::NonTrimmed);
-        const uint64_t skip_from = pos + run;
-        mark_untried_as(skip_from, skip, MapStatus::NonTrimmed);
-        pos = std::min(map_.device_size(), skip_from + skip);
-        skip = std::min(max_skip_, skip * 2);
-      }
+    auto skip_ahead = [&](uint64_t from) {
+      mark_untried_as(from, skip, MapStatus::NonTrimmed);
+      pos = std::min(map_.device_size(), from + skip);
+      skip = std::min(max_skip_, skip * 2);
       map_.set_current(pos, MapStatus::Untried);
-      print_progress("sweep", pos, false);
+    };
+
+    while (pos < map_.device_size() || !pending_.empty()) {
+      if (interrupted()) {
+        drain_pipe();
+        return false;
+      }
+      if (pending_.empty()) {
+        if (map_.status_at(pos) != MapStatus::Untried) {
+          Extent e;
+          if (!map_.find_first(MapStatus::Untried, pos, e)) break;
+          pos = e.pos;
+          continue;
+        }
+        uint64_t run = untried_run(pos);
+        if (run == 0) {
+          pos += sector_;
+          continue;
+        }
+        if (!submit_read(pos, run)) {
+          drain_pipe();
+          return false;
+        }
+        pos += run;
+        const uint32_t window = pipe_ ? std::max(2u, pipe_->slot_count() / 2) : 2u;
+        while (pending_.size() < window && pos < map_.device_size() &&
+               map_.status_at(pos) == MapStatus::Untried) {
+          uint64_t more = untried_run(pos);
+          if (more == 0) break;
+          if (!submit_read(pos, more)) {
+            drain_pipe();
+            return false;
+          }
+          pos += more;
+        }
+      }
+
+      PipeDone done;
+      PendingRead cur;
+      if (!take_done(done, cur)) {
+        drain_pipe();
+        return false;
+      }
+      if (done.read_ok && done.write_ok && !done.slow) {
+        map_.set_range(cur.pos, cur.len, MapStatus::Finished);
+        skip = skip0_;
+      } else if (done.read_ok && done.write_ok && done.slow) {
+        map_.set_range(cur.pos, cur.len, MapStatus::Finished);
+        if (!drain_pipe()) return false;
+        skip_ahead(cur.pos + cur.len);
+        status_.note("slow read at LBA " + std::to_string((cur.pos + cur.len) / sector_) +
+                     ", skipping ahead");
+      } else if (!done.read_ok) {
+        map_.set_range(cur.pos, cur.len, MapStatus::NonTrimmed);
+        if (!drain_pipe()) return false;
+        skip_ahead(cur.pos + cur.len);
+      } else {
+        pipe_error_ = "destination write failed";
+        drain_pipe();
+        return false;
+      }
+      print_progress("sweep", cur.pos + cur.len, false);
       maybe_persist();
     }
 
-    // Remaining untried holes get a second sequential pass without skipping.
     Extent hole;
     while (map_.find_first(MapStatus::Untried, 0, hole)) {
       if (interrupted()) return false;
@@ -277,7 +405,7 @@ class ImageEngine {
         maybe_persist();
       }
     }
-    return true;
+    return drain_pipe();
   }
 
   bool trim_extent(const Extent& ext) {
@@ -398,6 +526,9 @@ class ImageEngine {
   double last_smart_ = 0;
   uint64_t bytes_read_ = 0;
   SmartSnapshot smart_now_;
+  std::unique_ptr<ImagePipe> pipe_;
+  std::deque<PendingRead> pending_;
+  std::string pipe_error_;
 };
 
 }  // namespace
@@ -419,7 +550,16 @@ ImageResult run_image_sink(BlockDevice& src, ImageSink& dst, MapFile& map, const
     r.error = "mapfile size does not match source";
     return r;
   }
-  ImageEngine engine(src, dst, map, map_path, opt, smart);
+  ImageOptions local = opt;
+  if (local.buffer_bytes == 0) {
+    BufferBudget b;
+    std::string err;
+    if (choose_buffer_budget("auto", b, err)) {
+      local.buffer_bytes = b.bytes;
+      local.buffer_mib = b.mib;
+    }
+  }
+  ImageEngine engine(src, dst, map, map_path, local, smart);
   return engine.run();
 }
 

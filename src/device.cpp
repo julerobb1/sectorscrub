@@ -121,11 +121,98 @@ int physical_drive_index(const std::string& path) {
   }
 }
 
+struct TimedOpen {
+  char path[64];
+  DWORD access;
+  HANDLE result;
+};
+
+DWORD WINAPI timed_open_proc(LPVOID param) {
+  auto* job = static_cast<TimedOpen*>(param);
+  job->result = CreateFileA(job->path, job->access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, 0, nullptr);
+  return 0;
+}
+
+HANDLE open_handle_timeout(const char* path, DWORD access, DWORD timeout_ms) {
+  auto* job = new TimedOpen{};
+  std::snprintf(job->path, sizeof(job->path), "%s", path);
+  job->access = access;
+  job->result = INVALID_HANDLE_VALUE;
+  HANDLE th = CreateThread(nullptr, 0, timed_open_proc, job, 0, nullptr);
+  if (!th) {
+    HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+    delete job;
+    return h;
+  }
+  DWORD wait = WaitForSingleObject(th, timeout_ms);
+  if (wait == WAIT_TIMEOUT) {
+    CancelSynchronousIo(th);
+    wait = WaitForSingleObject(th, 250);
+  }
+  HANDLE result = INVALID_HANDLE_VALUE;
+  if (wait == WAIT_OBJECT_0) {
+    result = job->result;
+    delete job;
+  }
+  CloseHandle(th);
+  return result;
+}
+
+bool dos_device_exists(const char* name) {
+  char target[512];
+  DWORD n = QueryDosDeviceA(name, target, sizeof(target));
+  return n != 0;
+}
+
+struct TimedDriveType {
+  char root[4];
+  UINT type;
+};
+
+DWORD WINAPI timed_drive_type_proc(LPVOID param) {
+  auto* job = static_cast<TimedDriveType*>(param);
+  job->type = GetDriveTypeA(job->root);
+  return 0;
+}
+
+bool letter_is_local_disk(char letter) {
+  if (letter == 'A' || letter == 'B') return false;
+  auto* job = new TimedDriveType{};
+  job->root[0] = letter;
+  job->root[1] = ':';
+  job->root[2] = '\\';
+  job->root[3] = 0;
+  job->type = DRIVE_UNKNOWN;
+  HANDLE th = CreateThread(nullptr, 0, timed_drive_type_proc, job, 0, nullptr);
+  UINT type = DRIVE_UNKNOWN;
+  if (!th) {
+    type = GetDriveTypeA(job->root);
+    delete job;
+  } else {
+    DWORD wait = WaitForSingleObject(th, 400);
+    if (wait == WAIT_TIMEOUT) {
+      CancelSynchronousIo(th);
+      wait = WaitForSingleObject(th, 150);
+    }
+    if (wait == WAIT_OBJECT_0) {
+      type = job->type;
+      delete job;
+    }
+    CloseHandle(th);
+  }
+  return type == DRIVE_FIXED || type == DRIVE_REMOVABLE;
+}
+
 int disk_number_for_letter(char letter) {
+  if (!letter_is_local_disk(letter)) return -1;
   char vol[16];
   std::snprintf(vol, sizeof(vol), "\\\\.\\%c:", letter);
-  HANDLE h = CreateFileA(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
-                         nullptr);
+  char dos[8];
+  std::snprintf(dos, sizeof(dos), "%c:", letter);
+  if (!dos_device_exists(dos)) return -1;
+  HANDLE h = open_handle_timeout(vol, 0, 750);
   if (h == INVALID_HANDLE_VALUE) return -1;
   uint8_t buf[256] = {};
   DWORD ret = 0;
@@ -321,13 +408,20 @@ std::unique_ptr<BlockDevice> open_windows(const OpenRequest& req, std::string& e
 
 std::vector<DeviceIdentity> list_windows(std::string& error) {
   std::vector<DeviceIdentity> out;
+  int misses = 0;
   for (int i = 0; i < 64; ++i) {
-    std::string path = "\\\\.\\PhysicalDrive" + std::to_string(i);
-    HANDLE h = CreateFileA(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
+    char dos[32];
+    std::snprintf(dos, sizeof(dos), "PhysicalDrive%d", i);
+    if (!dos_device_exists(dos)) {
+      ++misses;
+      if (!out.empty() && misses >= 8) break;
+      continue;
+    }
+    misses = 0;
+    std::string path = std::string("\\\\.\\") + dos;
+    HANDLE h = open_handle_timeout(path.c_str(), 0, 1500);
     if (h == INVALID_HANDLE_VALUE) {
-      h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                      OPEN_EXISTING, 0, nullptr);
+      h = open_handle_timeout(path.c_str(), GENERIC_READ, 1500);
     }
     if (h == INVALID_HANDLE_VALUE) continue;
     DeviceIdentity id;

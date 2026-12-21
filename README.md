@@ -53,7 +53,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-`sectorscrub_tests` uses an in-memory disk that injects read errors, slow reads, pending sectors, dead sectors, and verify mismatches. It also covers container compression, spanning, hash verification, and hardware profiles.
+`sectorscrub_tests` uses an in-memory disk that injects read errors, slow reads, pending sectors, dead sectors, and verify mismatches. It also covers container compression, spanning, hash verification, hardware profiles, and bounded container memory.
 
 ## Windows usage
 
@@ -63,7 +63,9 @@ Open an elevated Command Prompt. Run `list` and note the physical drive index an
 sectorscrub list
 ```
 
-`--profile auto` is the default. At startup the tool prints the detected bus, media type, CPU count, RAM, SMART temperature in F, and the balanced chunk, skip, timeout, pacing, and compression-thread values. Any of those values can be overridden with the matching flag. Use `--profile manual` to keep the built-in defaults unless a flag is set.
+`--profile auto` is the default. At startup the tool prints the detected bus, media type, CPU count, RAM, SMART temperature in F, and the balanced chunk, skip, timeout, pacing, and compression-thread values. Compression uses at most two worker threads. Any of those values can be overridden with the matching flag. Use `--profile manual` to keep the built-in defaults unless a flag is set.
+
+`list` enumerates physical drives that are actually present and gives each probe a short timeout, so a missing letter or a stuck device does not stall the command.
 
 ### Phase 1 — image
 
@@ -76,6 +78,8 @@ sectorscrub image --src \\.\PhysicalDrive1 --dst E:\wd-rescue,F:\wd-rescue --map
 ```
 
 The container stores all-zero chunks as metadata only. `--compress auto` compresses a chunk when a quick check says it will shrink, otherwise it stores the chunk raw. `--split-gb` starts a new numbered part after the given size. `--reserve-gb` keeps that much free space on every destination volume and spills to the next `--dst` path when a volume fills. The manifest records a SHA-256 for every chunk and for the full recovered data.
+
+Imaging keeps a bounded RAM buffer so the source disk can keep reading while compressed chunks are written to the destination. `--buffer-mb auto` is the default: the tool uses about 25% of currently available RAM, leaves at least 4 GiB free for the OS (or 35% of total RAM on smaller machines), and clamps the buffer to 128–12288 MiB. `--buffer-mb N` sets an explicit cap. Completed container chunks are written and released immediately, so memory stays flat across a multi-terabyte disk. The chosen buffer size is printed at startup.
 
 Raw image example:
 

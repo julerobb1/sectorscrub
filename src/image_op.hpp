@@ -22,6 +22,8 @@ struct ImageOptions {
   bool no_scrape = false;
   bool quiet = false;
   std::string log_path;
+  uint64_t buffer_bytes = 0;
+  uint32_t buffer_mib = 0;
 };
 
 struct ImageResult {
